@@ -61,15 +61,16 @@ does not silently replace DASR's previous batch64 default.
 | L2 epsilon | .5 | 1.0 | 2.5 |
 | L2 step | .1 | .2 | .5 |
 | Patch side | 8 | 16 | 40 |
-| Ordinary train / eval steps | 10 / 20 | 10 / 20 | 10 / 20 |
-| CW-L2 eval steps | 30 | 30 | 30 |
+| Train / validation / test iterations | 10 / 50 / 50 | 10 / 50 / 50 | 10 / 50 / 50 |
+| CW-L2 validation / test iterations | 50 / 50 | 50 / 50 | 50 / 50 |
 
-Patch uses the existing pixel-replacement constraint and sign updates of 0.1.
+Patch retains the pixel-replacement constraint and default sign step size 0.1; validation/test size, step size and iterations can be overridden separately.
 These budgets are inherited experimental settings, not dimension-normalized
 equivalent attack strengths. DASR resolves them in `train_DASR.main`;
-shared baselines resolve them in `common.config_from_args`. Four-baseline and
-joint CLIs also expose explicit epsilon/step overrides. The DASR/SSEAT/CRT entries
-do not expose every such override: inspect `--help`, do not assume flags transfer.
+shared baselines resolve them in `common.config_from_args`. Every trainer now accepts
+the shared flags documented in [attack parameters](../ATTACK_PARAMETERS_zh.md).
+Validation includes historical monitoring; final tests use a separate copied configuration.
+The old --eval-attack-steps flag now controls validation only; --test-steps controls tests.
 
 ## Method-specific defaults
 
@@ -136,10 +137,12 @@ the exact upstream file (SHA256 enforced). The external repo is not distributed.
 
 ## Evaluation and reporting
 
-Ordinary final-test conditions: Clean, Patch, CW-L2, PGD-L2, PGD-Linf; plus AA-L2
-and AA-Linf. Positive AA subsets are class balanced; full-test mode preserves all
-test examples. DASR/SSEAT/CRT default AA sample count1000; four-baseline and joint
-CLIs default0. All README training examples explicitly request0 for comparability.
+Default final-test conditions: Clean, Patch, CW-L2, PGD-L2, PGD-Linf.
+AA-L2/AA-Linf are optional (--enable-autoattack), with the unchanged standard protocol.
+All final conditions now share one class-balanced test subset (default 1,000, seed 42).
+Use --test-samples 0 for the full test set; --test-subset-file can reuse saved indices.
+Legacy AA-only count/seed options no longer select a second subset in final-test paths.
+Validation coverage remains the full validation set. Compared with DASR-main (3), the default validation iterations increase from 20 to 50. Indices and their checksum are recorded in test_subset.json.
 
 Feature caches store actual paired final-test features on CPU. t-SNE defaults:
 1000 balanced source IDs, perplexity30, iterations1000, both2D/3D; distance bins60,
