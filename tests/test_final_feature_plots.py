@@ -105,6 +105,7 @@ def test_feature_path_does_not_change_accuracy(tmp_path, monkeypatch):
 
 def test_aa_subset_ids_match_clean_without_second_attack(tmp_path, monkeypatch):
     cfg = config(tmp_path)
+    cfg.test_samples = 5
     cfg.final_test_methods = ("clean", "autoattack_l2", "autoattack")
     model = TinyFeatureModel()
     loader = DataLoader(TensorDataset(torch.rand(9, 3, 2, 2), torch.arange(9)), batch_size=3)
@@ -125,7 +126,8 @@ def test_aa_subset_ids_match_clean_without_second_attack(tmp_path, monkeypatch):
     common.final_evaluation(model, bundle, cfg, torch.device("cpu"))
     assert calls == ["L2", "Linf"]
     _, data = plots.load_feature_cache(cfg.run_dir)
-    expected = sorted(common.autoattack_subset_indices(loader.dataset, cfg))
+    expected = sorted(json.loads((cfg.run_dir / "test_subset.json").read_text())["indices"])
+    assert data["clean"]["ids"].tolist() == expected
     assert data["autoattack"]["ids"].tolist() == expected
     assert data["autoattack_l2"]["ids"].tolist() == expected
     ids, ci, ai = plots.pair_features(data["clean"], data["autoattack"])

@@ -37,6 +37,9 @@ BATCH_DEFAULTS = {"cifar10": 64, "cifar100": 64, "tiny_imagenet": 16, "imagenett
 
 def protocol_settings(cfg, options):
     values = config_to_dict(cfg)
+    from .attack_config import TEST_ONLY_FIELDS
+    for key in TEST_ONLY_FIELDS:
+        values.pop(key, None)
     for name in (*PLOT_FIELDS, "resume", "device", "workers", "output_root", "run_name",
                  "run_directory", "run_dir", "data_root", "autoattack_batch_size",
                  "autoattack_samples", "autoattack_subset_seed", "final_test_methods"):
@@ -321,7 +324,7 @@ def build_parser(method):
                         autoattack_samples=0)
     help_overrides = {
         "batch_size": "Defaults: CIFAR 64, Tiny-ImageNet 16, Imagenette 32; saved explicitly.",
-        "autoattack_samples": "Balanced AA subset size; default 0 uses the entire test set.",
+        "autoattack_samples": "Legacy AA-only count; shared final tests use --test-samples.",
         "autoattack_batch_size": "Independent AA batch; default 4 for Imagenette, min(32,batch) otherwise.",
         "resume": "Resume last.pt from its last complete epoch; old July checkpoints are incompatible.",
     }
@@ -336,17 +339,11 @@ def build_parser(method):
     parser.add_argument("--grad-clip", type=float, default=1.0, help="DASR norm limit; 0 disables clipping")
     parser.add_argument("--run-dir")
     parser.add_argument("--eval-only", action="store_true")
-    parser.add_argument("--skip-autoattack", action="store_true")
     parser.add_argument("--selection-probe-size", type=int, default=500,
                         help="Align validation ordering to DASR monitor size; selection still uses full validation.")
     parser.add_argument("--depth", type=int, default=34)
     parser.add_argument("--widen-factor", type=int, default=10)
     parser.add_argument("--dropout", type=float, default=0.3)
-    for flag, default in (("train-attack-steps", 10), ("eval-attack-steps", 20), ("cw-eval-steps", 30)):
-        parser.add_argument("--" + flag, type=int, default=default)
-    parser.add_argument("--patch-size", type=int)
-    for flag in ("l2-eps", "l2-alpha", "linf-eps", "linf-alpha"):
-        parser.add_argument("--" + flag, type=float)
     if method in ("derpp", "gsa"):
         parser.add_argument("--buffer-size", type=int, default=5120,
                             help="CPU slots, unchanged default; DER++ keeps clean+anchor views (~2.93 GiB for 5120 Imagenette slots).")
@@ -394,13 +391,6 @@ def resolve_config(method, args):
     cfg.selection_probe_size = args.selection_probe_size
     if not 0 < cfg.selection_probe_size <= cfg.val_size:
         raise ValueError("selection-probe-size must be positive and <= val-size")
-    for name in ("train_attack_steps", "eval_attack_steps", "cw_eval_steps"):
-        if getattr(args, name) <= 0:
-            raise ValueError(f"{name} must be positive")
-        setattr(cfg, name, getattr(args, name))
-    for name in ("patch_size", "l2_eps", "l2_alpha", "linf_eps", "linf_alpha"):
-        if getattr(args, name) is not None:
-            setattr(cfg, name, getattr(args, name))
     if not 0 < cfg.patch_size <= cfg.image_size:
         raise ValueError("Patch size must be in 1..image_size")
     for name in ("l2_eps", "l2_alpha", "linf_eps", "linf_alpha"):

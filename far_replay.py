@@ -170,6 +170,7 @@ class FARHistoryBank:
             "train_attack_steps": int(cfg.train_attack_steps),
             "eval_attack_steps": int(cfg.eval_attack_steps),
             "cw_eval_steps": int(cfg.cw_eval_steps),
+            "validation_attack_overrides": cfg.validation_attack_overrides,
         }
         if self.path.exists():
             payload = torch.load(self.path, map_location="cpu", weights_only=False)

@@ -100,6 +100,9 @@ def protocol_settings(cfg, include_clean, drop_threshold, smoke, ablation=None,
                       far_component_threshold_pp=0.0, far_cache_dtype='float32'):
     ablation = ablation or AblationConfig()
     values = asdict(cfg)
+    from dasr_aligned.attack_config import TEST_ONLY_FIELDS
+    for key in TEST_ONLY_FIELDS:
+        values.pop(key, None)
     if cfg.backbone == 'wrn':
         # Legacy WRN protocols had no backbone key: retain their exact hashes.
         values.pop('backbone', None)
@@ -930,19 +933,23 @@ def run_experiment(cfg, policy='dtr', include_clean=True, threshold=1.0,
         ])
     # Training-only state is no longer needed; checkpoints/caches stay on disk.
     history_bank = previous_state = saved = None
+    from dasr_aligned.attack_config import for_test, evaluation_protocol
+    cfg = for_test(cfg)
+    from dasr_aligned.test_subset import prepare_test_loaders, subset_manifest
+    loaders = prepare_test_loaders(loaders, cfg)
     prepare_final_evaluation(model, device)
     # Save each evaluation condition independently, allowing AA interruptions to
     # continue without re-running already measured conditions.
-    evaluation_settings = {'evaluation_seed': cfg.evaluation_seed,
+    evaluation_settings = {'test_subset': subset_manifest(loaders.test),
+        'attack_protocol': evaluation_protocol(cfg), 'evaluation_seed': cfg.evaluation_seed,
         'autoattack_sampling_policy': AUTOATTACK_SAMPLING_POLICY,
         'subset_seed': cfg.autoattack_subset_seed, 'autoattack_samples': cfg.autoattack_samples,
         'test_dataset_size': len(loaders.test.dataset),
-        'autoattack_samples_effective': (len(loaders.test.dataset) if cfg.autoattack_samples == 0
-                                       else min(cfg.autoattack_samples, len(loaders.test.dataset))),
+        'autoattack_samples_effective': len(loaders.test.dataset),
         'autoattack_batch_size': cfg.autoattack_batch_size, 'requested_methods': cfg.final_test_methods,
         'eval_attack_steps': cfg.eval_attack_steps, 'cw_eval_steps': cfg.cw_eval_steps,
         'linf_eps': cfg.linf_eps, 'l2_eps': cfg.l2_eps, 'patch_size': cfg.patch_size}
-    final_fingerprint = digest({'model': model_digest(model),
+    final_fingerprint = digest({'evaluation_settings': evaluation_settings, 'model': model_digest(model),
         'autoattack_sampling_policy': AUTOATTACK_SAMPLING_POLICY,
         'evaluation_seed': cfg.evaluation_seed, 'subset_seed': cfg.autoattack_subset_seed,
         'autoattack_samples': cfg.autoattack_samples, 'autoattack_batch_size': cfg.autoattack_batch_size,
@@ -997,6 +1004,8 @@ def parse_args(argv=None):
         description='DASR with four historical/re-optimized replay-source modes'
     )
     add_backbone_argument(p)
+    from dasr_aligned.attack_config import add_attack_arguments
+    add_attack_arguments(p)
     from dasr_aligned.feature_plots import add_feature_arguments
     add_feature_arguments(p)
     p.add_argument('--policy', choices=POLICIES, default='dtr')
@@ -1025,7 +1034,7 @@ def parse_args(argv=None):
     p.add_argument('--autoattack-batch-size', type=int, default=None,
                    help='Final AutoAttack batch only; does not change training batch size')
     p.add_argument('--autoattack-samples', type=int, default=1000,
-                   help='Class-balanced AutoAttack subset size; 0 (or >= test size) uses the full test set')
+                   help='Legacy AA-only count; shared final tests use --test-samples instead')
     p.add_argument('--batch-size', type=int); p.add_argument('--workers', type=int, default=4)
     p.add_argument('--device', default='cuda')
     p.add_argument('--depth', type=int, default=34, help='WRN only; ignored by ResNet-18')
@@ -1041,7 +1050,7 @@ def parse_args(argv=None):
     p.add_argument('--completed-through', help='Declare a completed boundary for best-only legacy checkpoints')
     p.add_argument('--checkpoint-task', help='Task of an explicitly named checkpoint with an arbitrary filename')
     p.add_argument('--eval-only', action='store_true'); p.add_argument('--inspect-checkpoints', action='store_true')
-    p.add_argument('--skip-autoattack', action='store_true'); p.add_argument('--smoke', action='store_true')
+    p.add_argument('--smoke', action='store_true')
     p.add_argument('--dry-run', action='store_true',
                    help='Print resolved settings and task order without loading data or training')
     args = p.parse_args(argv)
@@ -1081,6 +1090,8 @@ def main(argv=None):
     cfg.autoattack_samples = a.autoattack_samples
     from dasr_aligned.feature_plots import apply_feature_arguments
     apply_feature_arguments(cfg, a)
+    from dasr_aligned.attack_config import apply_attack_arguments
+    apply_attack_arguments(cfg, a)
     if a.skip_autoattack or a.smoke:
         cfg.final_test_methods = tuple(x for x in cfg.final_test_methods if not x.startswith('autoattack'))
     if a.smoke:
@@ -1088,7 +1099,8 @@ def main(argv=None):
             raise ValueError('Smoke test supports CIFAR-shaped inputs')
         cfg.device,cfg.workers,cfg.batch_size = 'cpu',0,4
         cfg.depth,cfg.widen_factor = 10,1; cfg.task_epochs = {t:3 for t in cfg.task_sequence}
-        cfg.train_attack_steps = cfg.eval_attack_steps = cfg.cw_eval_steps = 1
+        cfg.train_attack_steps = cfg.eval_attack_steps = cfg.cw_eval_steps = cfg.test_attack_steps = 1
+        cfg.validation_attack_overrides = cfg.test_attack_overrides = {}
         cfg.max_train_batches = cfg.max_eval_batches = 1
         torch.set_num_threads(2)
     if a.dry_run:

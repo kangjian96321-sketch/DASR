@@ -82,6 +82,9 @@ def digest(value):
 
 def training_spec(cfg, options):
     values = config_to_dict(cfg)
+    from .attack_config import TEST_ONLY_FIELDS
+    for key in TEST_ONLY_FIELDS:
+        values.pop(key, None)
     # Evaluation-only options may change on a completed run without retraining.
     for key in (*PLOT_FIELDS, "resume", "device", "workers", "output_root",
                 "run_name", "run_directory", "run_dir", "data_root",
@@ -180,12 +183,16 @@ def train_epoch(model, ema, loader, optimizer, conditions, stage, epoch,
 
 
 def evaluation_spec(model, loaders, cfg, signature):
+    from .attack_config import evaluation_protocol
+    from .test_subset import subset_manifest
     dataset = loaders.test.dataset
     ordering = getattr(dataset, "samples", None)
     if ordering is None:
         targets = getattr(dataset, "targets", None)
         ordering = None if targets is None else list(map(int, targets))
     return {
+        "attack_protocol": evaluation_protocol(cfg),
+        "test_subset": subset_manifest(loaders.test),
         "training_signature": signature, "model_sha256": _model_hash(model),
         "data_root": str(Path(cfg.data_root).resolve()), "test_size": len(dataset),
         "test_order_sha256": digest(ordering),
@@ -193,9 +200,8 @@ def evaluation_spec(model, loaders, cfg, signature):
         "evaluation_seed": cfg.evaluation_seed, "batch_size": cfg.batch_size,
         "autoattack_sampling_policy": AUTOATTACK_SAMPLING_POLICY,
         "autoattack_samples": cfg.autoattack_samples,
-        "autoattack_samples_effective": (
-            len(dataset) if cfg.autoattack_samples == 0
-            else min(cfg.autoattack_samples, len(dataset))),
+        "autoattack_samples_effective": (len(dataset) if subset_manifest(loaders.test) is not None
+            or cfg.autoattack_samples == 0 else min(cfg.autoattack_samples, len(dataset))),
         "autoattack_batch_size": cfg.autoattack_batch_size,
         "autoattack_subset_seed": cfg.autoattack_subset_seed,
         "eval_attack_steps": cfg.eval_attack_steps, "cw_eval_steps": cfg.cw_eval_steps,
@@ -205,6 +211,10 @@ def evaluation_spec(model, loaders, cfg, signature):
 
 def final_test(model, loaders, cfg, device, signature):
     """Checkpoint individual evaluation conditions, including a partial AA run."""
+    from .attack_config import for_test
+    cfg = for_test(cfg)
+    from .test_subset import prepare_test_loaders
+    loaders = prepare_test_loaders(loaders, cfg)
     prepare_final_evaluation(model, device)
     spec = evaluation_spec(model, loaders, cfg, signature)
     fingerprint = digest(spec)
@@ -404,7 +414,7 @@ def build_parser():
         "batch_size": "Source clean images per training batch (default: 32).",
         "backbone": "Network: resnet18 (default) or wrn; no pretrained weights.",
         "autoattack_batch_size": "Independent final AutoAttack batch (default: 4).",
-        "autoattack_samples": "Balanced AA subset; default 0 evaluates the full test set.",
+        "autoattack_samples": "Legacy AA-only count; shared final tests use --test-samples.",
         "resume": "Resume from last.pt at the last complete epoch, or finish final evaluation.",
     }
     for action in parser._actions:
@@ -422,15 +432,6 @@ def build_parser():
     parser.add_argument("--run-dir", help="Explicit output directory, overrides --run-name")
     parser.add_argument("--eval-only", action="store_true",
                         help="Load the completed joint best model and evaluate without training")
-    parser.add_argument("--skip-autoattack", action="store_true")
-    parser.add_argument("--train-attack-steps", type=int, default=10)
-    parser.add_argument("--eval-attack-steps", type=int, default=20)
-    parser.add_argument("--cw-eval-steps", type=int, default=30)
-    parser.add_argument("--patch-size", type=int, default=None)
-    parser.add_argument("--l2-eps", type=float, default=None)
-    parser.add_argument("--l2-alpha", type=float, default=None)
-    parser.add_argument("--linf-eps", type=float, default=None)
-    parser.add_argument("--linf-alpha", type=float, default=None)
     return parser
 
 
@@ -449,15 +450,6 @@ def resolve_config(args):
     cfg.task_epochs = {"clean": args.clean_epochs, "joint": args.joint_epochs}
     joint_lr = args.joint_lr if args.joint_lr is not None else (0.01 if args.clean_epochs else 0.1)
     cfg.task_lrs = {"clean": args.clean_lr, "joint": joint_lr}
-    for name in ("train_attack_steps", "eval_attack_steps", "cw_eval_steps"):
-        value = getattr(args, name)
-        if value <= 0:
-            raise ValueError(f"--{name.replace('_', '-')} must be positive")
-        setattr(cfg, name, value)
-    for name in ("patch_size", "l2_eps", "l2_alpha", "linf_eps", "linf_alpha"):
-        value = getattr(args, name)
-        if value is not None:
-            setattr(cfg, name, value)
     if not 0 < cfg.patch_size <= cfg.image_size:
         raise ValueError("Patch size must be in 1..image_size")
     for name in ("l2_eps", "l2_alpha", "linf_eps", "linf_alpha"):

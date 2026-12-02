@@ -1,115 +1,157 @@
 # DASR: Degradation-Aware Source-Adaptive Replay for Continual Adversarial Training
 
-**2026-11-02 update:** every trainer selects best on the full validation set.
-SSEAT/CRT reuse those results for logging and selection. See
-[changes, replacement files and resume compatibility](docs/FULL_VALIDATION_20261102.md).
+[中文说明](README_zh.md) · [Attack parameters](ATTACK_PARAMETERS_zh.md) · [Implementation details](docs/protocol.md) · [Third-party notices](THIRD_PARTY_NOTICES.md)
 
-[中文说明](README_zh.md) · [Protocol and parameters](docs/protocol.md) · [Changes](docs/changes.md) · [GitHub upload guide](docs/github_upload_zh.md)
+DASR learns a sequence of adversarial tasks while retaining defenses against previously observed attacks. This repository provides DASR and seven comparison methods, forward and reverse task sequences, configurable validation/test attacks, and evaluation of completed checkpoints.
 
-Research implementation of continual adversarial training with task selection,
-historical-versus-regenerated replay, feature distillation, and comparison baselines.
-The repository contains DASR, SSEAT-aligned, CRT-aligned, TRADES, MART, DER++, GSA,
-and Joint-Mean, with WRN-34-10 and ResNet-18 backbones and final-test visualizations.
+## Method and implementations
 
-## Release definition
+DASR combines three modules:
 
-This snapshot is the **2026-11-02 full-validation selection release**, based on
-the 2026-10-26 DASR naming release. Every method selects best checkpoints using
-the full validation set; SSEAT/CRT now reuse those scores for logging and
-selection instead of selecting historical-task scores on a 500-example subset.
-`train_DASR.py` is the main entry;
-`train_DASR_clean_linf_l2_patch.py` fixes the reverse sequence. Import modules
-are `dasr_aligned` and `dasr_components`.
+- **DTR** selects historical tasks for replay using monitored performance changes.
+- **FAR — Forgetting-aware and attack re-optimization-aware replay** chooses between cached historical adversarial inputs and attacks regenerated against the current model.
+- **ACD** transfers features from the preceding-stage teacher using contrastive distillation, adaptive temperatures, and dynamic loss weighting.
 
-Inherited settings: all trainers select best only after warmup, means include
-zero accuracies, FAR defaults are **500/500**, and CRT uses the aligned L2/Linf ALR.
-The update preserves training losses, attack budgets, replay mechanisms and
-task orders. A different selected best can change subsequent training.
-The selection-policy identifier has changed: use a new run directory for this
-release and finish existing experiments with their original version.
-See [selection changes and migration](docs/FULL_VALIDATION_20261102.md).
+The code also includes SSEAT-aligned, CRT-aligned, TRADES, MART, DER++, GSA, and Joint-Mean. Their implementations use the common datasets, task interfaces, and validation protocol described below.
 
-Historical FAR examples still come from each attack's original selected model
-and persist across stages. Updating the preceding-stage accuracy reference does
-not regenerate those examples. The stage-refreshed FAR branch is not included.
+| Method | Implementation in this repository |
+|---|---|
+| SSEAT-aligned | Adversarial data replay and cross-model consistency regularization. |
+| CRT-aligned | Sampling of observed attacks and logit regularization; L2/Linf ALR and a local Patch-constrained branch. |
+| TRADES | KL inner attack by default, with the corresponding robust objective; `--trades-inner-loss ce` selects the retained CE attack option. |
+| MART | Boosted adversarial classification with misclassification-aware KL regularization. |
+| DER++ | Fixed adversarial inputs and stored pre-update logits for MSE distillation; replay classification uses attacks regenerated from clean seeds according to their source tasks. The reservoir updates during training. |
+| GSA | Accumulated positive/negative gradient statistics weight one CE objective over current and replay examples. Historical replay uses source-task attacks. Memory is frozen within a stage and updated once at its end; selected-epoch statistics are restored with the selected model. |
+| Joint-Mean | Equal-mean classification loss over the configured clean/attack conditions within each minibatch. |
 
-## 1. Environment
+GSA and DER++ are adapted to fixed semantic classes and changing attacks. GSA uses one weighted classification objective, avoiding duplication of current-task CE. The source-stage attack routing is implemented in `dasr_aligned/source_replay/`.
 
-Clone the repository, or download and extract its source ZIP:
+## Evaluation defaults
 
-```bash
-git clone https://github.com/kangjian96321-sketch/DASR.git
-cd DASR
-```
+| Setting | Default |
+|---|---|
+| Training attack iterations | 10 |
+| Validation and historical-monitor attack iterations | 50 |
+| Final-test attack iterations | 50 |
+| Final-test conditions | Clean, Patch, CW-L2, PGD-L2, PGD-Linf |
+| Final-test examples | One class-balanced subset of 1,000 images shared by every condition |
+| Test-subset seed | 42, independent of the training seed |
+| AutoAttack | Disabled; optional standard AA-L2 and AA-Linf |
+| Checkpoint selection | Full validation set, after warmup |
 
-When using a ZIP, open a terminal in the extracted directory containing
-`train_DASR.py` and `environment.yml`. Run all commands from that directory.
-Python 3.12 and the torch 2.4.1 /
-torchvision 0.19.1 pair are the regression target. Choose one setup:
+`--test-samples 0` evaluates the full test set. AutoAttack retains its standard protocol when enabled; `--test-steps` does not set AutoAttack's internal iteration or query budgets. Validation settings can affect the selected model and subsequent stages. Test-only overrides evaluate the already selected model.
+
+## Installation
+
+Download the source repository and open a terminal in the directory containing `train_DASR.py`. The supplied environment recipes specify Python 3.12, PyTorch 2.4.1, and torchvision 0.19.1.
 
 ```bash
-# NVIDIA / CUDA 12.1 recipe (Linux or Windows)
+# NVIDIA / CUDA 12.1 environment
 conda env create -f environment.yml
 conda activate dasr
+```
 
-# Alternative CPU-only regression environment
+For CPU checks:
+
+```bash
 conda env create -f environment-cpu.yml
 conda activate dasr-cpu
 ```
 
-Alternatively, inside an existing isolated Python environment:
+Alternatively, install into an existing Python environment:
 
 ```bash
 python -m pip install torch==2.4.1 torchvision==0.19.1 --index-url https://download.pytorch.org/whl/cu121
 python -m pip install -r requirements-dev.txt
 ```
 
-Replace `cu121` with `cpu` for CPU tests. These are reproduction pins, not a claim
-to use the newest PyTorch. For other compatible CUDA builds, consult the
-[official version-specific installation instructions](https://pytorch.org/get-started/previous-versions/).
-The YAML files are environment recipes, not fully resolved lockfiles. The
-actually tested runtime is recorded in `docs/test_environment.json`; local CPU
-verification is not a CUDA/Conda installation verification.
-
-The Conda YAML recipes already include the
-[official AutoAttack package](https://github.com/fra31/auto-attack) as a Git dependency.
-For the manual pip setup, install it separately:
+Use the `cpu` wheel index in place of `cu121` for CPU-only use. AutoAttack is optional for the pip setup:
 
 ```bash
 python -m pip install -r requirements-autoattack.txt
-python -m pip freeze
-python -c "import torch; print(torch.__version__, torch.cuda.is_available())"
 ```
 
-Keep the resolved AutoAttack revision and package list with each experiment;
-the install command follows upstream and is not a pinned commit. The source
-package does not bundle datasets, weights, AutoAttack, or a CRT checkout.
+Both Conda recipes include the AutoAttack dependency. Its requirements file follows upstream; record the resolved version/commit with experiment results. Dependencies and datasets retain their respective licenses.
 
-## 2. Data
+## Data preparation
 
-- `--dataset cifar10` / `cifar100`: torchvision downloads to `--data-root`.
-- `--dataset imagenette`: prepare an Imagenette-160 ImageFolder tree below.
-- `--dataset tiny_imagenet`: use `tiny-imagenet-200/train/` and the official
-  validation annotations, or class-organized validation folders.
+Supported dataset identifiers are `cifar10`, `cifar100`, `imagenette`, and `tiny_imagenet`. Supported backbones are `wrn` (WRN-34-10 by default) and `resnet18`. Models are initialized without pretrained weights.
+
+- **CIFAR-10/100:** torchvision downloads the data under `--data-root`.
+- **Imagenette:** prepare the Imagenette-160 ImageFolder layout below. A seeded holdout from `train/` provides validation; `val/` supplies the final test images.
+- **Tiny-ImageNet:** prepare `tiny-imagenet-200/train/` and `val/`, with official validation annotations or class-organized validation folders.
 
 ```text
-data/imagenette2-160/
-  train/<class_id>/*.JPEG
-  val/<class_id>/*.JPEG
+data/
+  imagenette2-160/
+    train/<class_id>/*.JPEG
+    val/<class_id>/*.JPEG
 ```
 
-For Imagenette, a seeded subset of `train/` is held out for model selection;
-the provided `val/` is the final test set. The default held-out size is 1,000
-(5,000 for the other datasets). No test labels are used for training or best
-selection. The split is seeded, not globally class-stratified; the monitor is
-a class-balanced subset of that split. Asking for more examples of a class than
-exist raises an error instead of silently duplicating examples.
+| Dataset | Input size | Validation holdout | L2 budget / step size | Linf budget / step size | Patch side |
+|---|---:|---:|---|---|---:|
+| CIFAR-10 / CIFAR-100 | 32 × 32 | 5,000 | 0.5 / 0.1 | 8/255 / 2/255 | 8 |
+| Tiny-ImageNet | 64 × 64 | 5,000 | 1.0 / 0.2 | 8/255 / 2/255 | 16 |
+| Imagenette | 160 × 160 | 1,000 | 2.5 / 0.5 | 8/255 / 2/255 | 40 |
 
-## 3. Both task orders
+Perturbations are applied in pixel space `[0, 1]`; input normalization is handled by the model's attack interface. Patch uses a pixel-replacement mask and default sign step size 0.1. Bounded CW-L2 evaluation uses `c=10`, `kappa=0`, `lr=0.05`, and the corresponding L2 budget.
 
-`pgd` means PGD-Linf, and `pgd_l2` means PGD-L2.
+The train/validation split is seeded. Class-balanced monitor/test sampling is applied separately. Validation and test samples have distinct roles; `--test-samples` does not change validation coverage.
 
-| Method | Clean → Patch → L2 → Linf | Clean → Linf → L2 → Patch |
+## Training
+
+Run commands from the repository root. The following examples use Imagenette, ResNet-18, batch size 32, seed 42, and the forward sequence. Use a distinct run name for every experiment. Append `--dry-run` to a training command to inspect its resolved configuration without training or loading data.
+
+```bash
+# Full DASR: DTR + FAR + ACD
+python -u run_attack_steps.py train --method dasr --sequence forward \
+  --dataset imagenette --backbone resnet18 --data-root ./data --batch-size 32 \
+  --policy dtr --ablation full --replay-source-mode fg_adaptive_lazy \
+  --drop-threshold-pp 1 --far-monitor-size 500 --far-history-size 500 \
+  --train-steps 10 --val-steps 50 --test-steps 50 \
+  --test-samples 1000 --test-subset-seed 42 --seed 42 --run-name dasr_forward_s42
+
+python -u run_attack_steps.py train --method sseat --sequence forward \
+  --dataset imagenette --backbone resnet18 --data-root ./data --batch-size 32 \
+  --test-samples 1000 --test-subset-seed 42 --seed 42 --run-name sseat_forward_s42
+
+python -u run_attack_steps.py train --method crt --sequence forward \
+  --dataset imagenette --backbone resnet18 --data-root ./data --batch-size 32 \
+  --crt-strategy croce --crt-use-alr --crt-alr-steps 1 \
+  --crt-alr-weight-initial 1 --crt-alr-weight-finetune 0.5 \
+  --test-samples 1000 --test-subset-seed 42 --seed 42 --run-name crt_forward_s42
+
+python -u run_attack_steps.py train --method trades --sequence forward \
+  --dataset imagenette --backbone resnet18 --data-root ./data --batch-size 32 \
+  --test-samples 1000 --test-subset-seed 42 --seed 42 --run-name trades_forward_s42
+
+python -u run_attack_steps.py train --method mart --sequence forward \
+  --dataset imagenette --backbone resnet18 --data-root ./data --batch-size 32 \
+  --test-samples 1000 --test-subset-seed 42 --seed 42 --run-name mart_forward_s42
+
+python -u run_attack_steps.py train --method derpp --sequence forward \
+  --dataset imagenette --backbone resnet18 --data-root ./data --batch-size 32 \
+  --test-samples 1000 --test-subset-seed 42 --seed 42 --run-name derpp_forward_s42
+
+python -u run_attack_steps.py train --method gsa --sequence forward \
+  --dataset imagenette --backbone resnet18 --data-root ./data --batch-size 32 \
+  --test-samples 1000 --test-subset-seed 42 --seed 42 --run-name gsa_forward_s42
+
+python -u run_attack_steps.py train --method joint --sequence forward \
+  --dataset imagenette --backbone resnet18 --data-root ./data --batch-size 32 \
+  --test-samples 1000 --test-subset-seed 42 --seed 42 --run-name joint_forward_s42
+```
+
+The examples use the default 10/50/50 iteration settings for every method. For CIFAR experiments, use `--dataset cifar10` or `--dataset cifar100`, `--backbone wrn`, and `--batch-size 64`. Dataset-specific attack budgets are resolved automatically. To select a GPU on Linux, prefix a command with `CUDA_VISIBLE_DEVICES=0`; on PowerShell, set `$env:CUDA_VISIBLE_DEVICES="0"` and put the Python command on one line.
+
+### Task sequences and original entry points
+
+- `forward`: Clean → Patch → PGD-L2 → PGD-Linf.
+- `reverse`: Clean → PGD-Linf → PGD-L2 → Patch.
+
+Use `--sequence reverse` and a new run name for reverse-order experiments. Internally, `pgd` denotes PGD-Linf and `pgd_l2` denotes PGD-L2. The unified launcher forwards to these native entries:
+
+| Method | Forward | Reverse |
 |---|---|---|
 | DASR | `train_DASR.py` | `train_DASR_clean_linf_l2_patch.py` |
 | SSEAT | `train_sseat_dasr_aligned.py` | `train_sseat_clean_linf_l2_patch.py` |
@@ -120,153 +162,139 @@ exist raises an error instead of silently duplicating examples.
 | GSA | `train_gsa_clean_patch_l2_linf.py` | `train_gsa_clean_linf_l2_patch.py` |
 | Joint-Mean | `train_joint_clean_patch_l2_linf.py` | `train_joint_clean_linf_l2_patch.py` |
 
-Original `train_trades.py`, `train_mart.py`, `train_derpp_baseline.py`,
-`train_gsa_baseline.py`, and `train_joint_dasr_aligned.py` remain available.
-For Joint-Mean the two entries specify the order of condition forwards in a
-joint minibatch, **not** sequential attack stages. They retain Clean → Joint.
+Joint-Mean runs Clean pretraining followed by joint training. Its two entries control condition-forward order within joint minibatches. Original generic baseline entries remain available.
 
-## 4. Training commands
+### Training and selection settings
 
-The following Linux examples explicitly use Imagenette, ResNet-18, batch 32,
-seed 42, all final-test examples, and an independent AutoAttack batch of 4.
-On PowerShell, omit `CUDA_VISIBLE_DEVICES=0` or set `$env:CUDA_VISIBLE_DEVICES="0"`
-before a single-line Python command. Always give each experiment its own name.
+Continual trainers default to 100 clean epochs and 30 epochs per attack, SGD with momentum 0.9 and weight decay 0.0005, peak learning rates 0.1/0.01, warmup followed by cosine decay, and EMA decay 0.999. Joint-Mean defaults to Clean100 + Joint90. Imagenette examples explicitly set batch size 32; DASR's implicit Imagenette batch default remains 64.
 
-```bash
-CUDA_VISIBLE_DEVICES=0 python train_DASR_clean_linf_l2_patch.py \
-  --dataset imagenette --backbone resnet18 --data-root ./data --batch-size 32 \
-  --policy dtr --ablation full --replay-source-mode fg_adaptive_lazy \
-  --far-monitor-size 500 --far-history-size 500 \
-  --autoattack-samples 0 --autoattack-batch-size 4 --seed 42 --run-name dasr_reverse_fullval_s42
+Best selection uses the full validation set over all seen tasks, including Clean and zero-valued accuracies. Selection starts after warmup; ties retain the earlier eligible best. For the default schedules, Clean becomes eligible at epoch 7 and an attack phase at epoch 3. Selected EMA parameters are stored together with the model's buffers. Diagnostic batch limits reduce evaluation coverage and should be left unset for full-validation experiments.
 
-CUDA_VISIBLE_DEVICES=0 python train_sseat_clean_linf_l2_patch.py \
-  --dataset imagenette --backbone resnet18 --data-root ./data --batch-size 32 \
-  --autoattack-samples 0 --autoattack-batch-size 4 --seed 42 --run-name sseat_reverse_fullval_s42
+### Replay controls and ablations
 
-CUDA_VISIBLE_DEVICES=0 python train_crt_clean_linf_l2_patch.py \
-  --dataset imagenette --backbone resnet18 --data-root ./data --batch-size 32 \
-  --crt-strategy croce --crt-use-alr --crt-alr-steps 1 \
-  --crt-alr-weight-initial 1 --crt-alr-weight-finetune 0.5 \
-  --autoattack-samples 0 --autoattack-batch-size 4 --seed 42 --run-name crt_reverse_fullval_s42
+Full DASR uses `--policy dtr --ablation full --replay-source-mode fg_adaptive_lazy`.
 
-CUDA_VISIBLE_DEVICES=0 python train_trades_clean_linf_l2_patch.py \
-  --dataset imagenette --backbone resnet18 --data-root ./data --batch-size 32 \
-  --autoattack-samples 0 --autoattack-batch-size 4 --seed 42 --run-name trades_reverse_fullval_s42
+| Option | Values / default |
+|---|---|
+| `--replay-source-mode` | `historical`, `regenerated`, `fg_adaptive`, `fg_adaptive_lazy` (default) |
+| `--policy` | `dtr` (default), `random`, `uniform`, `lowest_accuracy`; `none` is used with no-replay presets |
+| `--drop-threshold-pp` | 1 percentage point; DTR activates above this threshold |
+| `--far-monitor-size` | 500 validation examples per task |
+| `--far-history-size` | 500 training examples per task |
+| `--far-component-threshold-pp` | 0 percentage points for F/G probability clipping |
+| `--ablation` | `full`, `only_cls`, `no_distillation`, `no_contrast`, `fixed_weights`, `no_queue`, `fixed_temperature`, `no_dtr` |
 
-CUDA_VISIBLE_DEVICES=0 python train_mart_clean_linf_l2_patch.py \
-  --dataset imagenette --backbone resnet18 --data-root ./data --batch-size 32 \
-  --autoattack-samples 0 --autoattack-batch-size 4 --seed 42 --run-name mart_reverse_fullval_s42
+Historical adversarial examples are generated from each task's original selected model and retained. Updating the preceding-stage reference accuracy does not refresh these attacks. Lazy mode builds a training attack cache at first historical use, then reuses it. Monitor-cache generation remains eager.
 
-CUDA_VISIBLE_DEVICES=0 python train_derpp_clean_linf_l2_patch.py \
-  --dataset imagenette --backbone resnet18 --data-root ./data --batch-size 32 \
-  --autoattack-samples 0 --autoattack-batch-size 4 --seed 42 --run-name derpp_reverse_fullval_s42
+`run_ablations.py`, `run_far_source_modes.py`, and `run_replay_study.py` provide batch launchers. Inspect `--help` and `--dry-run` for the chosen launcher; method-specific settings belong to the corresponding trainer.
 
-CUDA_VISIBLE_DEVICES=0 python train_gsa_clean_linf_l2_patch.py \
-  --dataset imagenette --backbone resnet18 --data-root ./data --batch-size 32 \
-  --autoattack-samples 0 --autoattack-batch-size 4 --seed 42 --run-name gsa_reverse_fullval_s42
-```
+## Validation and test attack parameters
 
-TRADES defaults to KL inner attacks; `--trades-inner-loss ce` retains the
-legacy alternative. To run the old order, choose the left-column script. For
-CIFAR-100 + WRN-34-10 use `--dataset cifar100 --backbone wrn --batch-size 64`;
-CIFAR-10 changes only the dataset. Add `--dry-run` to inspect resolved settings
-without loading data. Do not pass DASR-only flags to other trainers.
+All trainers accept common step controls and phase-specific overrides. The original `--eval-attack-steps` now controls validation/monitoring; final testing is controlled independently by `--test-steps`.
 
-```bash
-python train_joint_clean_linf_l2_patch.py --dataset imagenette --backbone resnet18 --data-root ./data --batch-size 32 --autoattack-samples 0 --autoattack-batch-size 4 --seed 42 --run-name joint_reverse_fullval_s42
-```
+| Scope | Options |
+|---|---|
+| Training | `--train-steps` / `--train-attack-steps` |
+| Validation/monitoring | `--val-steps` / `--validation-steps` / `--eval-attack-steps` |
+| Test | `--test-steps`; `--test-seed` |
+| PGD-L2, PGD-Linf | `--val-pgd-l2-{steps,eps,alpha}`, `--val-pgd-linf-{steps,eps,alpha}`; replace `val` with `test` for testing |
+| Patch | `--val-patch-{steps,size,alpha}`; corresponding `--test-patch-*` |
+| CW-L2 | `--val-cw-{steps,c,kappa,lr,bound-eps}`; corresponding `--test-cw-*` |
+| Conditions | `--test-attacks clean patch cw_l2 pgd_l2 pgd` |
+| AutoAttack | `--enable-autoattack`; `--autoattack-batch-size` |
 
-### Replay and ablations
+Braces in this table describe separate flag names. For example, `--test-pgd-l2-steps 100 --test-pgd-l2-alpha 0.1` changes those two PGD-L2 test parameters. Base `--l2-eps`, `--l2-alpha`, `--linf-eps`, `--linf-alpha`, and `--patch-size` affect training and inherited evaluation settings; use phase-specific overrides for evaluation-only changes.
 
-DASR supports `--replay-source-mode historical|regenerated|fg_adaptive|fg_adaptive_lazy`
-and `--policy dtr|random|uniform|lowest_accuracy`. Lazy caching creates a training
-cache only on the first historical-replay use, then reuses it. It is not an
-automatic cache-refresh policy.
+### Shared test subset
 
-`--ablation` accepts `full`, `only_cls`, `no_distillation`, `no_contrast`,
-`fixed_weights`, `no_queue`, `fixed_temperature`, and `no_dtr`.
-`run_ablations.py` and `run_far_source_modes.py` default to the old order and
-forward `--task-sequence clean pgd pgd_l2 patch` for reverse-order experiments.
-Use a separate output root/run name and inspect their `--dry-run` first.
-`run_replay_study.py` uses the old order and does not accept `--task-sequence`.
-For a reverse-order selector study, use the reverse DASR entry separately for
-each policy; controls can use `--match-schedule` with the DTR run's
-`replay_schedule.json` when matching replay activation is required.
+Every final-test condition uses the same ordered sample IDs. The subset is recorded in `test_subset.json` with dataset identity, class counts, indices, and a checksum.
 
-## 5. Selection, resume and evaluation
+- `--test-samples 1000 --test-subset-seed 42`: balanced subset.
+- `--test-samples 0`: full test set.
+- `--test-subset-file /path/to/test_subset.json`: reuse saved IDs; also pass the matching sample count.
 
-For a phase of E epochs, W = min(E−1, floor(0.05 E)+1), with a minimum of one
-warmup epoch for E>1. Best is eligible when the **one-based epoch > W**.
-Default Clean: W=6, first eligible epoch=7. Default attack: W=2, first eligible
-epoch=3. A one-epoch diagnostic phase has W=0. Accuracy means include 0%; ties
-retain the earlier eligible checkpoint. The scheduler and selector use one
-shared function. Warmup epochs still train, validate and save resume state.
+`--autoattack-samples` and `--autoattack-subset-seed` are retained legacy options. Shared final testing uses `--test-samples` and `--test-subset-seed` instead. `--tsne-samples` controls visualization sampling, independently of final-test subset construction.
 
-All trainers use full validation for best-checkpoint selection. SSEAT/CRT use
-the same full-validation results for both current and historical tasks in
-their logs and selection scores. FAR monitor/history sizes remain 500/500.
-Explicit diagnostic evaluation batch limits still truncate validation; omit
-them in formal experiments. The selection-policy version has changed: use
-a new run directory instead of resuming a pre-update native checkpoint.
-See [protocol details](docs/protocol.md).
+## Evaluate a completed checkpoint
 
-- DASR epoch continuation: repeat the exact command with `--resume --resume-mode epoch`.
-  Keep the complete run folder: a not-yet-built adversarial replay cache still needs
-  its historical `*_selected.pt`. The resume file embeds panels and already-built
-  caches, not every historical model. Clean replay itself needs no attack model.
-  Default DASR `--resume` restarts an unfinished task from its preceding boundary.
-- SSEAT/CRT: repeat the exact entry and options with `--resume`; restart after the
-  last completed stage, not an exact interrupted epoch. SSEAT requires its memory file.
-- TRADES/MART/DER++/GSA/Joint: repeat the exact command with `--resume` for epoch resume.
-  `--eval-only` requires completed training and the same run identity.
-- Keep new and old orders in separate directories. Old selection/ALR protocols
-  must not be relabeled as this release. DASR's explicit legacy-import utilities
-  remain for compatibility; any such continuation is a mixed-protocol run.
-- `--autoattack-samples 0` evaluates the full available test set, whatever its size.
-  Positive smaller counts use deterministic class-balanced sampling. This is
-  distinct from `--far-monitor-size` and `--tsne-samples`.
-
-## 6. Figures
-
-Add `--plot-final-features --tsne-samples 1000 --tsne-dimensions both` to a training
-or completed-run evaluation command. Features come from actual final-test
-attacks. If no feature cache exists, evaluation must be run again to collect it;
-accuracy numbers alone cannot reconstruct features. Cached figures can be redrawn:
+`evaluate_attacks.py` reads the original run configuration and loads its final-stage selected best. It performs no training or checkpoint reselection and writes results to a separate directory. Preserve the complete original run directory, including its configuration and completion metadata.
 
 ```bash
-python plot_final_features.py --run-dir ./runs/your_run --tsne-samples 1000 --tsne-dimensions both --feature-distance l2
+python -u evaluate_attacks.py \
+  --run-dir /path/to/completed_run --expect-method dasr \
+  --data-root ./data --device cuda:0 \
+  --test-steps 50 --test-samples 1000 --test-subset-seed 42 \
+  --output-dir ./results/dasr_test50_s42
 ```
 
-Outputs include all-condition/per-attack t-SNE, clean reference, distance density
-curves and per-attack histograms. Category is encoded by color and attack by
-marker. t-SNE uses matched, class-balanced clean IDs across conditions. Additional
-boundary copies show a **projected surrogate**, not the original classifier's
-true boundary. Distance correctness/error overlays are not decision thresholds.
+Set `--expect-method` to `dasr`, `sseat`, `crt`, `trades`, `mart`, `derpp`, `gsa`, or `joint`. Replace `/path/to/completed_run` with the directory printed by the original trainer. The equivalent unified entry is `python run_attack_steps.py test ...` with the same evaluation arguments. Append `--dry-run` to check configuration and checkpoint loading without attack evaluation; this check does not load and validate the dataset itself.
 
-## 7. Tests and artifacts
+Examples of extra evaluation options:
+
+```text
+# PGD-100, while Patch and CW remain at --test-steps (50 by default)
+--test-pgd-l2-steps 100 --test-pgd-linf-steps 100
+
+# Patch-100 with an explicit Patch step size
+--test-patch-steps 100 --test-patch-alpha 0.05
+
+# Full test set and standard AutoAttack in addition to the basic conditions
+--test-samples 0 --enable-autoattack --autoattack-batch-size 4
+```
+
+Use a new output directory for each evaluation protocol. An interrupted independent evaluation can continue with the same command, same explicit `--output-dir`, and `--resume`. Its configuration/checkpoint fingerprint must match. Outputs include `attack_results.json`, `attack_results.csv`, and `test_subset.json`.
+
+The loader verifies method, final stage, completion records, saved configuration, and model shape. SSEAT/CRT additionally require the completed-stage model to match the final best. A mismatch needs matching source files from the original run; the evaluator does not substitute another checkpoint.
+
+## Resume training and migrate older runs
+
+Use the original entry, settings, and run directory for training continuation:
+
+- DASR: `--resume --resume-mode epoch` continues from an epoch checkpoint. Default `--resume-mode task` restarts an unfinished task from its boundary.
+- SSEAT/CRT: `--resume` continues from the last completed stage. Keep SSEAT's replay memory with its checkpoints.
+- TRADES/MART/DER++/GSA/Joint: `--resume` continues from the stored epoch state.
+
+When upgrading from older releases, retain the original code for unfinished runs. This version adds validation configuration fields and changes default validation strength. GSA's native resume signature also includes source-file hashes; FAR caches validate their configuration. Restoring numerical defaults alone does not ensure native resume compatibility. Completed models can be tested through the independent evaluator when the required original metadata passes its checks.
+
+## Outputs and feature plots
+
+Training folders contain configuration, validation metrics, selected and resume checkpoints, resource records, and final-test outputs. Filenames differ by trainer family. Preserve the entire folder for reproducibility.
+
+To collect final-test features, add `--plot-final-features --tsne-samples 1000 --tsne-dimensions both` to a native training/completed-run command. The independent `evaluate_attacks.py` entry does not collect feature plots. Redraw an existing feature cache with:
+
+```bash
+python plot_final_features.py --run-dir /path/to/run_with_feature_cache \
+  --tsne-samples 1000 --tsne-dimensions both --feature-distance l2
+```
+
+Outputs include t-SNE plots and clean/adversarial feature-distance distributions. Features use matched image IDs across conditions. Projected surrogate-boundary overlays visualize the fitted two-dimensional surrogate. Their geometry does not describe the original classifier's exact high-dimensional boundary.
+
+## Tests and source integrity
 
 ```bash
 python -B -m pytest -q tests --prune-test-artifacts -p no:cacheprovider
-python train_DASR.py --smoke --dataset cifar10 --run-name smoke_check
+python verify_source_replay_install.py
 ```
 
-Tests use synthetic data and fake AutoAttack where appropriate; they do not
-establish real-dataset accuracy. Three full ResNet multi-stage checkpoint tests
-need at least 2 GiB free temporary disk and explicitly skip otherwise. Real
-ResNet forward/backward tests are separate. Leave several GiB free for a full run.
-GitHub Actions runs the CPU suite; CUDA experiments remain the user's responsibility.
-`docs/TEST_REPORT.md` describes this release's local verification.
-The 2026-11-02 CPU regression completed with **323 passed and no skipped tests**.
+Tests cover attack argument routing, shared test subsets, checkpoint loading, replay behavior, and selection. Tests using synthetic data or mocked attacks do not generate benchmark accuracies. The environment files specify reproducible dependency versions; CUDA experiment results require the corresponding real-data runs.
 
-Run directories contain configs, environment metadata, metrics, checkpoints,
-resource records and final-test results. DASR and the baseline families have
-different checkpoint filenames; do not rename files to force compatibility.
-`export_run_artifacts.py`, `summarize_ablations.py`, and `summarize_replay_study.py`
-provide export helpers. Data, runtime caches, private logs, and weights are excluded
-by `.gitignore` and are not shipped in this source release.
+## Repository structure
 
-## Attribution and publication
+```text
+train_DASR.py                 DASR trainer
+train_*.py                   Native method and task-order entries
+run_attack_steps.py          Unified training/testing entry
+evaluate_attacks.py          Independent final-best evaluation
+dasr_aligned/                Shared models, data, attacks and baseline runners
+dasr_aligned/source_replay/  GSA statistics/memory and source-task replay
+dasr_components.py          DASR feature-distillation components
+far_replay.py               Historical caches and F/G replay routing
+replay_policies.py          Historical-task selection
+my_functions/              Networks and attack implementations
+tests/                     Regression tests
+docs/                      Protocol and historical implementation notes
+```
 
-See [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) for CRT provenance and external
-dependencies. This source snapshot does not include a repository-wide LICENSE
-or a finalized paper citation.
+## Citation and licensing
+
+The final paper citation will be added when its bibliographic information is available. See [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) for algorithm provenance and external dependencies. This source snapshot does not contain a repository-wide LICENSE file; it does not assign a new license to third-party code. Dataset files and trained checkpoints are distributed separately from the source code.

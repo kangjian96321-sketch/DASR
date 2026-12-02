@@ -204,6 +204,7 @@ def test_resnet_aa_balance_feature_cache_and_checkpoint_roundtrip(tmp_path, monk
     cfg.max_eval_batches = None
     cfg.final_test_methods = ("clean", "autoattack_l2", "autoattack")
     cfg.plot_final_features, cfg.autoattack_samples, cfg.autoattack_batch_size = True, 10, 2
+    cfg.test_samples = 10  # Shared by Clean and both AA norms.
     model = common.make_backbone(cfg).eval()
     labels = torch.arange(20) % 10
     loader = DataLoader(TensorDataset(torch.rand(20, 3, 32, 32), labels), batch_size=2)

@@ -107,6 +107,10 @@ def make_feature_store(model, loader, cfg):
               "linf_eps", "linf_alpha", "l2_eps", "l2_alpha", "patch_size", "patch_alpha",
               "max_eval_batches", "num_classes")
     spec = {field: getattr(cfg, field) for field in fields}
+    from .attack_config import evaluation_protocol
+    spec["attack_protocol"] = evaluation_protocol(cfg, "test")
+    from .test_subset import subset_manifest
+    spec["test_subset"] = subset_manifest(loader)
     spec["autoattack_sampling_policy"] = AUTOATTACK_SAMPLING_POLICY
     spec.update(schema=1, model_sha256=_model_hash(model),
                 data_root=str(Path(cfg.data_root).resolve()), test_size=len(loader.dataset),

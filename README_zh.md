@@ -1,98 +1,152 @@
-# DASR 持续对抗训练代码
+# DASR：面向持续对抗训练的退化感知来源自适应重放
 
-DASR：Degradation-Aware Source-Adaptive Replay for Continual Adversarial Training。
+[English](README.md) · [攻击参数](ATTACK_PARAMETERS_zh.md) · [实现细节](docs/protocol.md) · [第三方说明](THIRD_PARTY_NOTICES.md)
 
-**2026-11-02 更新：**所有方法统一使用完整验证集选择 best。
-SSEAT/CRT 的选模与日志复用同一组全量结果。
-见[修改对比、替换文件及续训说明](docs/FULL_VALIDATION_20261102.md)。
+DASR 在逐阶段学习新攻击的同时保持对历史攻击的防御能力。本仓库提供 DASR、七种对比方法、正逆序任务入口、可配置的验证和测试攻击，以及对已完成模型的独立评估。
 
-[English](README.md)｜[技术与参数](docs/protocol.md)｜[修改前后对比](docs/changes.md)｜[GitHub 上传操作](docs/github_upload_zh.md)
+## 方法与对比实现
 
-当前为基于 20261026 命名版的 **2026-11-02 完整验证集选模版本**，包含 DASR、SSEAT-aligned、
-CRT-aligned、TRADES、MART、DER++、GSA 和联合训练，支持 WRN-34-10、ResNet-18 及最终特征可视化。
-主入口统一为 `train_DASR.py`，逆序入口为 `train_DASR_clean_linf_l2_patch.py`，
-模块统一为 `dasr_aligned` 和 `dasr_components`；导入、批量启动器和测试同步更新。
-本次将 SSEAT/CRT 的历史任务选模从 500 样本子集改为完整验证集，其他方法保持原有全量选模。
-训练损失、攻击预算、重放机制及默认攻击顺序保持不变；选中的 best 改变后，后续训练轨迹可能变化。
-见[选模更新与迁移说明](docs/FULL_VALIDATION_20261102.md)。
+- **DTR**：根据监控到的表现变化选择需要重放的历史任务。
+- **FAR（Forgetting-aware and attack re-optimization-aware replay）**：在历史对抗缓存与针对当前模型重新生成的攻击之间选择重放来源。
+- **ACD**：通过对比蒸馏、自适应温度和动态损失权重，传递上一阶段教师模型的特征信息。
 
-## 本版已经统一的内容
+| 方法 | 本仓库中的实现 |
+|---|---|
+| SSEAT-aligned | 对抗数据重放与跨模型一致性正则化。 |
+| CRT-aligned | 已见攻击采样与 logit 正则化；包含 L2/L∞ ALR 和局部 Patch 约束分支。 |
+| TRADES | 默认 KL 内层攻击及对应鲁棒目标；保留 `--trades-inner-loss ce` 选项。 |
+| MART | 对抗分类与误分类感知 KL 正则化。 |
+| DER++ | 固定历史对抗输入与更新前 logits 用于 MSE 蒸馏；重放分类依据缓存来源任务，对干净输入重新生成攻击。训练期间逐批更新蓄水池。 |
+| GSA | 使用累积正负梯度统计，为当前与重放样本的单一 CE 目标加权；按来源任务重新生成攻击。阶段内冻结历史缓存，阶段结束后更新一次，并恢复所选 best 对应的统计量。 |
+| Joint-Mean | 在每个 minibatch 内，对指定干净／攻击条件的分类损失等权求均值。 |
 
-- FAR 默认 `monitor=500`、`history=500`，包括命令行和直接调用函数的默认值。
-- 所有训练器在各自阶段的 warm-up 结束之后才开始选择 best。
-- 当前与历史任务均使用完整验证集选择 best，SSEAT/CRT 复用同一组结果写日志。
-- 对评估条件等权求平均时计入 0%，全 0% 也能选出合法 best；同分保留先出现者。
-- 每个方法均提供新旧两种顺序入口。
-- CRT 的 L2/L∞ ALR 合入后续官方对齐模块；Patch ALR 保留项目扩展实现。
-- 新选模策略进入配置和恢复校验，避免旧实验被直接当成新协议续跑。
+GSA 和 DER++ 适配类别不变、攻击变化的设定。GSA 不再重复叠加当前任务 CE；相关实现位于 `dasr_aligned/source_replay/`。
 
-**没有改动的内容：**数据划分、原攻击预算、损失主体、DTR/F/G 路由、缓存跨阶段保留、
-原对比方法的重放机制。没有合入“每阶段刷新 FAR 历史样本”的分支。
-warm-up 和计入 0% 的规则沿用之前的版本。本次更新全局选模协议标识，旧原生断点不能
-直接作为本版断点续训。正在运行的实验保留原目录，本版使用新的结果目录。
+## 当前默认协议
 
-## 1. 安装环境
+| 项目 | 默认设置 |
+|---|---|
+| 训练攻击步数 | 10 |
+| 验证及历史监控攻击步数 | 50 |
+| 最终测试攻击步数 | 50 |
+| 测试条件 | Clean、Patch、CW-L2、PGD-L2、PGD-L∞ |
+| 测试样本 | 所有条件共用同一组类别均衡的 1,000 张图像 |
+| 测试子集种子 | 42，与训练种子独立 |
+| AutoAttack | 默认关闭；可选 standard AA-L2 和 AA-L∞ |
+| best 选择 | warmup 结束后，在完整验证集上选取 |
 
-可以克隆仓库，也可以下载源码 ZIP 后解压：
+`--test-samples 0` 使用完整测试集。启用 AutoAttack 后仍保留 standard 协议，`--test-steps` 不改变其内部迭代／查询预算。验证参数可能影响 best 选择和后续阶段训练；独立测试参数用于评估已经选出的模型。
 
-```bash
-git clone https://github.com/kangjian96321-sketch/DASR.git
-cd DASR
-```
+## 环境安装
 
-使用 ZIP 时，在包含 `train_DASR.py` 和 `environment.yml` 的解压目录打开终端。
-后续命令均在项目根目录执行。环境安装二选一：
+下载仓库源码，在包含 `train_DASR.py` 的目录打开终端。环境文件指定 Python 3.12、PyTorch 2.4.1、torchvision 0.19.1。
 
 ```bash
-# NVIDIA GPU 环境：CUDA 12.1 依赖配方
+# NVIDIA / CUDA 12.1
 conda env create -f environment.yml
 conda activate dasr
 
-# 或者 CPU 测试环境
+# CPU 检查环境（二选一）
 conda env create -f environment-cpu.yml
 conda activate dasr-cpu
 ```
 
-已有独立 Python 环境也可使用：
+也可在已有 Python 环境中安装：
 
 ```bash
 python -m pip install torch==2.4.1 torchvision==0.19.1 --index-url https://download.pytorch.org/whl/cu121
 python -m pip install -r requirements-dev.txt
-python -m pip install -r requirements-autoattack.txt
-python -c "import torch; print(torch.__version__, torch.cuda.is_available())"
 ```
 
-CPU 用户将 `cu121` 换为 `cpu`。没有 NVIDIA GPU 时不要安装 GPU 环境配方。
-环境 YAML 已包含 AutoAttack 的官方 Git 安装依赖；源码不随包附送。
-该 VCS 依赖未固定 commit，请保存安装时解析到的 commit 和 `pip freeze` 输出，
-正式比较实验应使用同一 commit，避免上游后续更新造成差异。
-YAML 是安装配方，不是完整依赖锁文件；本次实际 CPU 测试环境记录在
-`docs/test_environment.json`。没有在本机重新安装 Conda 环境或完成真实 CUDA 训练。
+仅使用 CPU 时，将 `cu121` 改为 `cpu`。使用 pip 安装时，AutoAttack 可单独安装：
 
-PyTorch 版本配对及其他 CUDA 安装命令参考
-[官方安装说明](https://pytorch.org/get-started/previous-versions/)。
+```bash
+python -m pip install -r requirements-autoattack.txt
+```
 
-## 2. 数据准备
+两个 Conda 环境文件均包含 AutoAttack。其依赖文件跟随上游仓库，实验时应记录实际安装版本／提交号。依赖库和数据集各自保留原有许可。
 
-CIFAR-10/100 由 torchvision 下载至 `--data-root`。Imagenette 需要事先解压：
+## 数据准备
+
+支持 `cifar10`、`cifar100`、`imagenette`、`tiny_imagenet`。主干支持 `wrn`（默认 WRN-34-10）和 `resnet18`，均不加载预训练权重。
+
+- CIFAR-10/100：由 torchvision 下载至 `--data-root`。
+- Imagenette：使用 Imagenette-160 ImageFolder 目录；从 `train/` 中划分验证集，提供的 `val/` 作为最终测试集。
+- Tiny-ImageNet：准备 `tiny-imagenet-200/train/` 和 `val/`；验证目录支持官方标注或按类别整理的目录。
 
 ```text
-data/imagenette2-160/
-  train/类别文件夹/图片.JPEG
-  val/类别文件夹/图片.JPEG
+data/
+  imagenette2-160/
+    train/<class_id>/*.JPEG
+    val/<class_id>/*.JPEG
 ```
 
-Imagenette 从 `train/` 中按 `split_seed` 留出 1000 张作为验证集，`val/` 用作最终测试集。
-输入尺寸为 160×160。其他支持的数据集默认留出 5000 张验证样本。
-Tiny-ImageNet 支持原 `val_annotations.txt`，也支持已经按类别整理的验证目录。
-验证集划分本身是固定种子的随机划分；monitor 是从中抽出的类别均衡子集，不能把两者混为一谈。
-测试集不参与选模或重放决策。
+| 数据集 | 输入尺寸 | 留出验证样本数 | L2 预算／步长 | L∞ 预算／步长 | Patch 边长 |
+|---|---:|---:|---|---|---:|
+| CIFAR-10/100 | 32 × 32 | 5,000 | 0.5／0.1 | 8/255／2/255 | 8 |
+| Tiny-ImageNet | 64 × 64 | 5,000 | 1.0／0.2 | 8/255／2/255 | 16 |
+| Imagenette | 160 × 160 | 1,000 | 2.5／0.5 | 8/255／2/255 | 40 |
 
-## 3. 所有方法的新旧两种入口
+攻击作用于 `[0,1]` 像素空间，归一化由模型攻击接口处理。Patch 使用局部像素替换，默认符号更新步长为 0.1。有界 CW-L2 测试使用 `c=10`、`kappa=0`、`lr=0.05` 及对应 L2 预算。
 
-内部 `pgd` 表示 PGD-L∞，`pgd_l2` 表示 PGD-L2。
+训练／验证划分由随机种子确定；监控集与测试子集分别执行类别均衡采样。`--test-samples` 不改变验证集覆盖范围。
 
-| 方法 | 旧顺序：Clean→Patch→L2→L∞ | 新顺序：Clean→L∞→L2→Patch |
+## 训练命令
+
+以下示例均从仓库根目录执行，使用 Imagenette、ResNet-18、batch=32、seed=42 和正序任务。不同实验使用不同 `--run-name`。在任意训练命令末尾添加 `--dry-run`，可只查看配置而不加载数据或训练。
+
+```bash
+# 完整 DASR：DTR + FAR + ACD
+python -u run_attack_steps.py train --method dasr --sequence forward \
+  --dataset imagenette --backbone resnet18 --data-root ./data --batch-size 32 \
+  --policy dtr --ablation full --replay-source-mode fg_adaptive_lazy \
+  --drop-threshold-pp 1 --far-monitor-size 500 --far-history-size 500 \
+  --train-steps 10 --val-steps 50 --test-steps 50 \
+  --test-samples 1000 --test-subset-seed 42 --seed 42 --run-name dasr_forward_s42
+
+python -u run_attack_steps.py train --method sseat --sequence forward \
+  --dataset imagenette --backbone resnet18 --data-root ./data --batch-size 32 \
+  --test-samples 1000 --test-subset-seed 42 --seed 42 --run-name sseat_forward_s42
+
+python -u run_attack_steps.py train --method crt --sequence forward \
+  --dataset imagenette --backbone resnet18 --data-root ./data --batch-size 32 \
+  --crt-strategy croce --crt-use-alr --crt-alr-steps 1 \
+  --crt-alr-weight-initial 1 --crt-alr-weight-finetune 0.5 \
+  --test-samples 1000 --test-subset-seed 42 --seed 42 --run-name crt_forward_s42
+
+python -u run_attack_steps.py train --method trades --sequence forward \
+  --dataset imagenette --backbone resnet18 --data-root ./data --batch-size 32 \
+  --test-samples 1000 --test-subset-seed 42 --seed 42 --run-name trades_forward_s42
+
+python -u run_attack_steps.py train --method mart --sequence forward \
+  --dataset imagenette --backbone resnet18 --data-root ./data --batch-size 32 \
+  --test-samples 1000 --test-subset-seed 42 --seed 42 --run-name mart_forward_s42
+
+python -u run_attack_steps.py train --method derpp --sequence forward \
+  --dataset imagenette --backbone resnet18 --data-root ./data --batch-size 32 \
+  --test-samples 1000 --test-subset-seed 42 --seed 42 --run-name derpp_forward_s42
+
+python -u run_attack_steps.py train --method gsa --sequence forward \
+  --dataset imagenette --backbone resnet18 --data-root ./data --batch-size 32 \
+  --test-samples 1000 --test-subset-seed 42 --seed 42 --run-name gsa_forward_s42
+
+python -u run_attack_steps.py train --method joint --sequence forward \
+  --dataset imagenette --backbone resnet18 --data-root ./data --batch-size 32 \
+  --test-samples 1000 --test-subset-seed 42 --seed 42 --run-name joint_forward_s42
+```
+
+未显式填写步数的示例同样采用训练／验证／测试 10/50/50。CIFAR 实验改为 `--dataset cifar10` 或 `--dataset cifar100`、`--backbone wrn`、`--batch-size 64`；攻击预算随数据集自动设置。
+
+Linux 下可在命令前加 `CUDA_VISIBLE_DEVICES=0` 选择显卡。PowerShell 下先设置 `$env:CUDA_VISIBLE_DEVICES="0"`，再将 Python 命令写为单行。
+
+### 任务顺序与原入口
+
+- 正序 `forward`：Clean → Patch → PGD-L2 → PGD-L∞。
+- 逆序 `reverse`：Clean → PGD-L∞ → PGD-L2 → Patch。
+
+逆序实验使用 `--sequence reverse` 并更换运行名。代码中 `pgd` 表示 PGD-L∞，`pgd_l2` 表示 PGD-L2。统一入口转发至以下原脚本：
+
+| 方法 | 正序 | 逆序 |
 |---|---|---|
 | DASR | `train_DASR.py` | `train_DASR_clean_linf_l2_patch.py` |
 | SSEAT | `train_sseat_dasr_aligned.py` | `train_sseat_clean_linf_l2_patch.py` |
@@ -101,132 +155,141 @@ Tiny-ImageNet 支持原 `val_annotations.txt`，也支持已经按类别整理�
 | MART | `train_mart_clean_patch_l2_linf.py` | `train_mart_clean_linf_l2_patch.py` |
 | DER++ | `train_derpp_clean_patch_l2_linf.py` | `train_derpp_clean_linf_l2_patch.py` |
 | GSA | `train_gsa_clean_patch_l2_linf.py` | `train_gsa_clean_linf_l2_patch.py` |
-| 联合训练 | `train_joint_clean_patch_l2_linf.py` | `train_joint_clean_linf_l2_patch.py` |
+| Joint-Mean | `train_joint_clean_patch_l2_linf.py` | `train_joint_clean_linf_l2_patch.py` |
 
-原 `train_trades.py`、`train_mart.py`、`train_derpp_baseline.py`、`train_gsa_baseline.py`
-和 `train_joint_dasr_aligned.py` 仍保留。固定顺序入口不允许再覆盖其顺序。
-**联合训练的双入口仅指定同一 minibatch 内条件前向的排列；它仍然是 Clean→Joint，
-不是三阶段持续训练。**改变排列可能影响共享 BN 的更新顺序，但不改变均值目标定义。
+Joint-Mean 先执行 Clean 预训练，再执行联合训练；正逆序入口控制联合 minibatch 中的条件前向顺序。原有通用训练入口仍可使用。
 
-## 4. Imagenette + ResNet-18 训练命令
+### 训练与 best 选择
 
-以下 Linux 命令统一显式指定 batch32、seed42、全测试集 AA、AA batch4。
-依次运行；`CUDA_VISIBLE_DEVICES` 可按实际 GPU 编号调整。
+持续训练默认 Clean100 个 epoch、每种攻击 30 个 epoch；使用 SGD、momentum=0.9、weight decay=0.0005，干净／攻击峰值学习率为 0.1／0.01，warmup 后采用余弦调度，EMA decay=0.999。Joint-Mean 默认 Clean100 + Joint90。
 
-```bash
-CUDA_VISIBLE_DEVICES=0 python train_DASR_clean_linf_l2_patch.py \
-  --dataset imagenette --backbone resnet18 --data-root ./data --batch-size 32 \
-  --policy dtr --ablation full --replay-source-mode fg_adaptive_lazy \
-  --far-monitor-size 500 --far-history-size 500 \
-  --autoattack-samples 0 --autoattack-batch-size 4 --seed 42 --run-name dasr_reverse_fullval_s42
+Imagenette 示例均显式指定 batch=32；DASR 未指定 batch 时仍默认 64。best 在完整验证集的所有已见任务上按平均准确率选择，包含 Clean 和 0% 项。warmup 后才允许更新 best，分数相同保留更早检查点。默认 Clean 从第 7 个 epoch、攻击阶段从第 3 个 epoch 开始具备资格。保存的模型包含所选 EMA 参数与模型缓冲区。正式实验不要设置截断验证的诊断批次数上限。
 
-CUDA_VISIBLE_DEVICES=0 python train_sseat_clean_linf_l2_patch.py \
-  --dataset imagenette --backbone resnet18 --data-root ./data --batch-size 32 \
-  --autoattack-samples 0 --autoattack-batch-size 4 --seed 42 --run-name sseat_reverse_fullval_s42
+### 重放与消融
 
-CUDA_VISIBLE_DEVICES=0 python train_crt_clean_linf_l2_patch.py \
-  --dataset imagenette --backbone resnet18 --data-root ./data --batch-size 32 \
-  --crt-strategy croce --crt-use-alr --crt-alr-steps 1 \
-  --crt-alr-weight-initial 1 --crt-alr-weight-finetune 0.5 \
-  --autoattack-samples 0 --autoattack-batch-size 4 --seed 42 --run-name crt_reverse_fullval_s42
+完整 DASR 使用 `--policy dtr --ablation full --replay-source-mode fg_adaptive_lazy`。
 
-CUDA_VISIBLE_DEVICES=0 python train_trades_clean_linf_l2_patch.py --dataset imagenette --backbone resnet18 --data-root ./data --batch-size 32 --autoattack-samples 0 --autoattack-batch-size 4 --seed 42 --run-name trades_reverse_fullval_s42
-CUDA_VISIBLE_DEVICES=0 python train_mart_clean_linf_l2_patch.py --dataset imagenette --backbone resnet18 --data-root ./data --batch-size 32 --autoattack-samples 0 --autoattack-batch-size 4 --seed 42 --run-name mart_reverse_fullval_s42
-CUDA_VISIBLE_DEVICES=0 python train_derpp_clean_linf_l2_patch.py --dataset imagenette --backbone resnet18 --data-root ./data --batch-size 32 --autoattack-samples 0 --autoattack-batch-size 4 --seed 42 --run-name derpp_reverse_fullval_s42
-CUDA_VISIBLE_DEVICES=0 python train_gsa_clean_linf_l2_patch.py --dataset imagenette --backbone resnet18 --data-root ./data --batch-size 32 --autoattack-samples 0 --autoattack-batch-size 4 --seed 42 --run-name gsa_reverse_fullval_s42
-CUDA_VISIBLE_DEVICES=0 python train_joint_clean_linf_l2_patch.py --dataset imagenette --backbone resnet18 --data-root ./data --batch-size 32 --autoattack-samples 0 --autoattack-batch-size 4 --seed 42 --run-name joint_reverse_fullval_s42
-```
-
-旧顺序换成表格左列入口，并给出独立 `run-name`。CIFAR-100 + WRN-34-10 改为
-`--dataset cifar100 --backbone wrn --batch-size 64`，CIFAR-10 再替换数据集名。
-Windows PowerShell 不支持开头的 Linux 环境变量语法；先执行
-`$env:CUDA_VISIBLE_DEVICES="0"`，再运行单行 `python ...` 命令。
-
-所有正式命令均可先加 `--dry-run` 查看配置；不能只改 run-name 就认为顺序已改变。
-DASR 的 Imagenette 默认 batch 仍为 64，其他入口通常为 32，所以这里显式指定 32。
-不要向 SSEAT/CRT 传 DASR 专有的 `--ablation`、`--far-*`、`--clean-epochs` 等参数。
-TRADES 默认使用 KL 内循环攻击目标；`--trades-inner-loss ce` 可选择旧 CE 模式。
-
-## 5. 重放选项与消融
-
-| `--replay-source-mode` | 实现 |
+| 参数 | 可选值／默认值 |
 |---|---|
-| `historical` | 全部历史缓存，预先生成训练缓存 |
-| `regenerated` | 全部使用当前模型重新攻击 |
-| `fg_adaptive` | F/G 路由，预先生成训练缓存 |
-| `fg_adaptive_lazy` | F/G 路由，首次需要历史重放才生成训练缓存 |
+| `--replay-source-mode` | `historical`、`regenerated`、`fg_adaptive`、`fg_adaptive_lazy`（默认） |
+| `--policy` | `dtr`（默认）、`random`、`uniform`、`lowest_accuracy`；无重放预设使用 `none` |
+| `--drop-threshold-pp` | 1 个百分点，超过阈值触发 DTR |
+| `--far-monitor-size` | 每任务 500 张验证样本 |
+| `--far-history-size` | 每任务 500 张训练样本 |
+| `--far-component-threshold-pp` | F/G 来源概率截断阈值，默认 0 个百分点 |
+| `--ablation` | `full`、`only_cls`、`no_distillation`、`no_contrast`、`fixed_weights`、`no_queue`、`fixed_temperature`、`no_dtr` |
 
-惰性缓存减少未被使用缓存的提前生成，不等于每个 batch 都重建，也不等于自动刷新过期缓存。
-`monitor=500` 是每个任务用于监测的固定验证样本规模；`history=500` 是每个任务的训练缓存规模，
-来自训练集，不是将验证样本用于训练。默认缓存精度是 float32，`uint8` 可选但会改变量化精度。
+历史对抗样本由各任务初次学习时所选模型生成并保留。更新上一阶段参考准确率不意味着刷新历史攻击。lazy 模式在首次选用历史来源时建立训练对抗缓存并复用；监控缓存仍提前建立。
 
-任务选择 `--policy` 支持 `dtr/random/uniform/lowest_accuracy`。
-消融支持 `full/only_cls/no_distillation/no_contrast/fixed_weights/no_queue/fixed_temperature/no_dtr`。
-批量运行脚本 `run_ablations.py`、`run_far_source_modes.py` 默认使用旧顺序；
-逆序可追加 `--task-sequence clean pgd pgd_l2 patch`，并使用新的输出根目录。
-`run_replay_study.py` 固定使用旧顺序，不接受 `--task-sequence`。
-逆序选择器对比请分别调用 DASR 逆序入口；需要匹配重放触发日程时，对照组使用
-`--match-schedule` 指向 DTR 运行生成的 `replay_schedule.json`。
+批量入口包括 `run_ablations.py`、`run_far_source_modes.py`、`run_replay_study.py`。使用前检查对应 `--help` 和 `--dry-run`；方法专属参数应传给对应训练器。
 
-## 6. best、恢复与最终测试
+## 验证与测试攻击参数
 
-实际选模条件是 `epoch + 1 > warmup_epochs`，其中 epoch 为从 0 开始的索引。
-默认 100 轮 Clean 的 warm-up 为 6 轮，第 7 轮开始选；30 轮攻击为 2 轮，第 3 轮开始选。
-warm-up 期间仍进行训练、验证及断点保存，但不把这些模型当作 best。
-单轮诊断训练没有 warm-up，可选择唯一一轮；正式默认日程不受该边界处理影响。
+原 `--eval-attack-steps` 现在仅控制验证／监控，最终测试通过 `--test-steps` 独立控制。
 
-所有方法计入 0%，并统一使用完整验证集选择 best。SSEAT/CRT 的当前与历史任务均复用
-完整验证结果作为日志和选模依据；FAR monitor/history 仍为 500/500。
-显式诊断用的验证批次数上限仍然有效，正式实验不要设置该上限。
-选模协议版本已更新，请使用新结果目录，不要直接续训更新前的原生断点。详见 `docs/protocol.md`。
+| 范围 | 参数 |
+|---|---|
+| 训练 | `--train-steps`／`--train-attack-steps` |
+| 验证／监控 | `--val-steps`／`--validation-steps`／`--eval-attack-steps` |
+| 测试 | `--test-steps`；`--test-seed` |
+| PGD-L2／L∞ | `--val-pgd-l2-{steps,eps,alpha}`、`--val-pgd-linf-{steps,eps,alpha}`；测试将 `val` 换为 `test` |
+| Patch | `--val-patch-{steps,size,alpha}` 及对应 `--test-patch-*` |
+| CW-L2 | `--val-cw-{steps,c,kappa,lr,bound-eps}` 及对应 `--test-cw-*` |
+| 测试条件 | `--test-attacks clean patch cw_l2 pgd_l2 pgd` |
+| AutoAttack | `--enable-autoattack`；`--autoattack-batch-size` |
 
-- DASR 精确到 epoch 续训：原完整命令追加 `--resume --resume-mode epoch`。
-  请保留完整运行目录：尚未生成的历史攻击缓存仍需要对应的 `*_selected.pt`。
-  resume 文件包含监测面板和已生成缓存，不包含所有历史模型；Clean 重放本身不依赖攻击模型。
-- DASR 默认仅 `--resume`：最新未完成任务从阶段起点重新训练。
-- SSEAT/CRT：同入口、同设置追加 `--resume`，从上一个已完成阶段继续；不是精确到 epoch。
-  SSEAT 必须保留 `adr_memory.pt`，不能只复制权重。
-- TRADES/MART/DER++/GSA/Joint：追加 `--resume` 恢复最近完整 epoch；训练结束后可 `--eval-only`。
-- 新旧序列、不同 batch、不同选模协议、不同 CRT ALR 配置不能在同一目录强行续训。
-- DASR 保留显式旧 checkpoint 导入能力，但这类继续训练需标记为混合协议，不能作为本版从头训练结果。
+表中大括号表示分别存在的参数名。例如 `--test-pgd-l2-steps 100 --test-pgd-l2-alpha 0.1`。基础参数 `--l2-eps`、`--l2-alpha`、`--linf-eps`、`--linf-alpha`、`--patch-size` 会影响训练及继承这些设置的评估；只调整评估时使用对应的阶段参数。
 
-`--autoattack-samples 0` 表示完整测试集，不固定为 10,000 张；具体数量取决于数据集。
-正数且小于测试集时采用类别均衡子集。`--autoattack-batch-size` 只影响 AA 的计算批量。
-最终常规条件包括 Clean、Patch、CW-L2、PGD-L2、PGD-L∞，另测 AA-L2/L∞。
+### 所有攻击共用测试子集
 
-## 7. 散点图和特征距离图
+所有最终测试条件共用同一顺序的图像 ID；`test_subset.json` 保存数据集标识、类别计数、样本索引和校验值。
 
-正式运行或补做最终评估时加：
+- `--test-samples 1000 --test-subset-seed 42`：类别均衡子集。
+- `--test-samples 0`：完整测试集。
+- `--test-subset-file /path/to/test_subset.json`：复用已有索引，同时指定相同样本数。
+
+`--autoattack-samples` 和 `--autoattack-subset-seed` 为兼容保留；统一最终测试中改用 `--test-samples` 和 `--test-subset-seed`。`--tsne-samples` 仅控制可视化样本数。
+
+## 已完成模型的独立测试
+
+`evaluate_attacks.py` 从原运行目录读取配置并加载最终阶段选出的 best，不重新训练或重新选 best；结果写入单独目录。请保留完整运行目录及其配置、完成状态文件。
 
 ```bash
---plot-final-features --tsne-samples 1000 --tsne-dimensions both
+python -u evaluate_attacks.py \
+  --run-dir /path/to/completed_run --expect-method dasr \
+  --data-root ./data --device cuda:0 \
+  --test-steps 50 --test-samples 1000 --test-subset-seed 42 \
+  --output-dir ./results/dasr_test50_s42
 ```
 
-仅重绘已有特征缓存，不再生成攻击：
+`--expect-method` 可改为 `dasr`、`sseat`、`crt`、`trades`、`mart`、`derpp`、`gsa`、`joint`。原运行目录以训练时实际打印的位置为准。等价入口为 `python run_attack_steps.py test ...`。追加 `--dry-run` 可核对配置和检查点加载，此时不加载并核验数据集。
+
+附加参数示例：
+
+```text
+# 仅两种 PGD 改为 100 步，Patch/CW 仍使用 --test-steps（默认 50）
+--test-pgd-l2-steps 100 --test-pgd-linf-steps 100
+
+# Patch 改为 100 步、步长 0.05
+--test-patch-steps 100 --test-patch-alpha 0.05
+
+# 完整测试集，并增加 standard AutoAttack
+--test-samples 0 --enable-autoattack --autoattack-batch-size 4
+```
+
+每套评估协议使用新的输出目录。独立测试中断后，使用相同命令、相同显式 `--output-dir` 并追加 `--resume`；代码会核对配置和检查点指纹。输出包括 `attack_results.json`、`attack_results.csv`、`test_subset.json`。
+
+加载器会检查方法、最终阶段、完成记录、配置和模型形状。SSEAT/CRT 还要求 completed-stage 模型与最终 best 一致；若不一致，应核对原运行目录中的配套文件，加载器不会自动换用另一个检查点。
+
+## 续训及旧版本迁移
+
+使用原入口、原设置和原运行目录继续训练：
+
+- DASR：`--resume --resume-mode epoch` 从 epoch 检查点继续；默认 task 模式从阶段边界重启未完成任务。
+- SSEAT/CRT：`--resume` 从最近完成的阶段继续；SSEAT 需保留对应重放缓存。
+- TRADES/MART/DER++/GSA/Joint：`--resume` 从已保存的 epoch 状态继续。
+
+旧版本尚未完成的训练应保留原代码继续。本版新增验证配置字段并改变默认验证强度；GSA 的原生续训签名包含源码哈希，FAR 缓存也核对配置。仅将数值恢复为旧设置不足以保证原生续训兼容。已完成模型可通过独立测试入口复测，前提是原始配套元数据通过校验。
+
+## 输出与特征图
+
+训练目录保存配置、验证指标、best／续训检查点、资源记录和最终测试结果；不同训练器的检查点命名不同，建议保留整个运行目录。
+
+需要采集最终测试特征时，在原生训练／已完成运行的评估命令中加入 `--plot-final-features --tsne-samples 1000 --tsne-dimensions both`。独立 `evaluate_attacks.py` 不采集特征图。已有特征缓存可重新绘图：
 
 ```bash
-python plot_final_features.py --run-dir ./runs/你的实验目录 --tsne-samples 1000 --tsne-dimensions both --feature-distance l2
+python plot_final_features.py --run-dir /path/to/run_with_feature_cache \
+  --tsne-samples 1000 --tsne-dimensions both --feature-distance l2
 ```
 
-输出总图、Clean 图、Clean 与各攻击的分图、距离密度总曲线和每攻击直方图。
-类别用颜色区分、攻击用符号区分；t-SNE 使用各条件共有、类别均衡、源样本一一对应的子集。
-边界副本是投影空间的近似预测分界，不是原模型真实分类边界；距离图中的正确/错误分布也不是阈值。
-只有准确率 JSON、没有特征缓存时，必须加载模型重新评估，无法从准确率反推出散点图。
+输出包括 t-SNE 与干净／对抗特征距离分布，使用跨条件匹配的图像 ID。投影代理边界显示二维拟合代理的几何结构，不代表原分类器的精确高维决策边界。
 
-## 8. 测试与上传
+## 检查与源码校验
 
 ```bash
 python -B -m pytest -q tests --prune-test-artifacts -p no:cacheprovider
-python train_DASR.py --smoke --dataset cifar10 --run-name smoke_check
+python verify_source_replay_install.py
 ```
 
-三项完整 ResNet 多阶段 checkpoint 测试需要至少 2 GiB 临时磁盘空间，不足会明确跳过。
-其余测试含合成数据训练、重放、恢复、真实网络前向/反向、模拟 AA 及绘图，
-不等于重新完成 Imagenette/CIFAR 的正式 GPU 实验。
-本版于 2026-11-02 完成 CPU 回归：**323 项通过，无跳过**，详见 `docs/TEST_REPORT.md`。
-`--prune-test-artifacts` 仅清理 pytest 生成的函数级临时文件，失败调试时可不加。
+测试覆盖攻击参数路由、统一测试子集、检查点加载、重放和选模。合成数据／模拟攻击测试不产生数据集性能指标；CUDA 性能结果需实际运行对应实验。
 
-源代码包不含数据集、权重、真实实验日志或本机绝对路径。`.gitignore` 也排除了这些运行产物。
-实际上传操作见 [GitHub 上传说明](docs/github_upload_zh.md)。
-第三方来源见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)；当前源码版本未包含仓库级
-LICENSE 和定稿论文引用信息。
+## 目录结构
+
+```text
+train_DASR.py                 DASR 训练器
+train_*.py                   各方法及顺序入口
+run_attack_steps.py          统一训练／测试入口
+evaluate_attacks.py          独立最终 best 测试
+dasr_aligned/                数据、模型、攻击及对比方法
+dasr_aligned/source_replay/  GSA 统计／缓存及来源任务重放
+dasr_components.py          DASR 特征蒸馏组件
+far_replay.py               历史缓存与 F/G 来源路由
+replay_policies.py          历史任务选择
+my_functions/              网络及攻击实现
+tests/                     回归测试
+docs/                      协议与历史实现说明
+```
+
+## 引用与许可
+
+正式论文引用信息在书目信息确定后补充。算法来源和外部依赖见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。当前源码未包含仓库级 LICENSE，未替第三方代码指定新许可；数据和训练检查点与源码分别提供。

@@ -161,7 +161,7 @@ class NativeAdversary:
         return adv_images
 
     @staticmethod
-    def patch(model, images, labels, patch_size=8, iters=10, norm_fn=None):
+    def patch(model, images, labels, patch_size=8, iters=10, norm_fn=None, alpha=0.1):
         was_training = model.training
         model.eval()
         b, c, h, w = images.size()
@@ -180,7 +180,7 @@ class NativeAdversary:
                 outputs = model(model_input)
                 loss = F.cross_entropy(outputs, labels)
                 grad = torch.autograd.grad(loss, adv_images)[0]
-                adv_images = adv_images.detach() + 0.1 * grad.sign()
+                adv_images = adv_images.detach() + alpha * grad.sign()
                 adv_images = torch.where(mask == 1.0, adv_images, images)
                 adv_images = torch.clamp(adv_images, min=0, max=1).detach()
         model.train(was_training)

@@ -28,7 +28,9 @@ def main():
     p.add_argument('--skip-autoattack', action='store_true')
     p.add_argument('--exclude-clean', action='store_true')
     p.add_argument('--dry-run', action='store_true')
-    args = p.parse_args()
+    args, extra = p.parse_known_args()
+    if any(x.split("=")[0] in {"--policy", "--seed", "--match-schedule", "--run-dir"} for x in extra):
+        p.error("Use the study launcher options for run identity")
     if args.ablation in ('only_cls','no_dtr'):
         p.error('This preset has no replay. Use run_ablations.py for ablation studies.')
     if len(set(args.seeds)) != len(args.seeds):
@@ -47,7 +49,7 @@ def main():
                    '--output-root', str(output), '--run-name', args.run_name,
                    '--device', args.device, '--workers', str(args.workers),
                    '--ablation', args.ablation, '--resume-mode', args.resume_mode]
-            cmd += ['--replay-source-mode', args.replay_source_mode]
+            cmd += ['--replay-source-mode', args.replay_source_mode, *extra]
             if policy != 'dtr':
                 cmd += ['--match-schedule', str(anchor)]
             if args.batch_size:

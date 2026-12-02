@@ -31,7 +31,8 @@ def test_new_entry_config_and_four_modes(mode, capsys, monkeypatch):
     assert cfg['batch_size'] == 32 and cfg['patch_size'] == 40
     assert cfg['l2_eps'] == 2.5 and cfg['l2_alpha'] == .5
     assert cfg['linf_eps'] == 8 / 255 and cfg['train_attack_steps'] == 10
-    assert cfg['eval_attack_steps'] == 20
+    assert cfg['eval_attack_steps'] == 50
+    assert cfg['test_attack_steps'] == 50 and cfg['cw_eval_steps'] == 50
     assert result['settings']['far_replay']['source_mode'] == mode
     assert result['run_dir'].startswith('runs_replay_clean_linf_l2_patch')
 

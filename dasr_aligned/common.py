@@ -56,8 +56,6 @@ FINAL_TEST_METHODS: Tuple[str, ...] = (
     "cw_l2",
     "pgd_l2",
     "pgd",
-    "autoattack_l2",
-    "autoattack",
 )
 
 METRIC_COLUMNS: Tuple[str, ...] = (
@@ -135,8 +133,15 @@ class ExperimentConfig:
     l2_eps: float = 0.5
     l2_alpha: float = 0.1
     train_attack_steps: int = 10
-    eval_attack_steps: int = 20
-    cw_eval_steps: int = 30
+    eval_attack_steps: int = 50
+    cw_eval_steps: int = 50
+    test_attack_steps: int = 50
+    test_evaluation_seed: Optional[int] = None
+    test_samples: int = 1000
+    test_subset_seed: int = 42
+    test_subset_file: Optional[str] = None
+    validation_attack_overrides: Dict[str, dict] = field(default_factory=dict)
+    test_attack_overrides: Dict[str, dict] = field(default_factory=dict)
     patch_size: int = 8
     patch_alpha: float = 0.1
     autoattack_samples: int = 1000
@@ -204,6 +209,8 @@ class ExperimentConfig:
 
 def add_shared_arguments(parser: argparse.ArgumentParser) -> None:
     add_backbone_argument(parser)
+    from .attack_config import add_attack_arguments
+    add_attack_arguments(parser)
     from .feature_plots import add_feature_arguments
     add_feature_arguments(parser)
     parser.add_argument(
@@ -223,14 +230,15 @@ def add_shared_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--split-seed", type=int, default=42)
     parser.add_argument("--evaluation-seed", type=int, default=42)
-    parser.add_argument("--autoattack-subset-seed", type=int, default=42)
+    parser.add_argument("--autoattack-subset-seed", type=int, default=42,
+                        help="Legacy AA-only seed; shared final tests use --test-subset-seed.")
     parser.add_argument(
         "--autoattack-batch-size", type=int, default=None,
         help="Final AutoAttack batch only; defaults to min(32, training batch size).",
     )
     parser.add_argument(
         "--autoattack-samples", type=int, default=1000,
-        help="Class-balanced AutoAttack subset size; 0 (or >= test size) uses the full test set.",
+        help="Legacy AA-only count; shared final tests use --test-samples instead.",
     )
     parser.add_argument(
         "--batch-size",
@@ -326,6 +334,8 @@ def config_from_args(method: str, args: argparse.Namespace) -> ExperimentConfig:
         raise ValueError("sseat_base_task_fraction must be in [0, 1]")
     if cfg.sseat_temperature <= 0.0:
         raise ValueError("sseat_temperature must be positive")
+    from .attack_config import apply_attack_arguments
+    apply_attack_arguments(cfg, args)
     return cfg
 
 
@@ -756,6 +766,10 @@ def autoattack_subset_indices(dataset: Dataset, cfg: ExperimentConfig) -> List[i
     seed depends on neither the method/model nor the AA norm. Strict balancing
     fails explicitly if a class lacks its quota; it never duplicates examples.
     """
+    # Prepared final-test loaders already contain the common sample selection.
+    # Use every entry in exactly that order; never subsample AA a second time.
+    if getattr(dataset, "test_subset_manifest", None) is not None:
+        return list(range(len(dataset)))
     total = len(dataset)
     if total == 0:
         raise ValueError("AutoAttack evaluation dataset is empty")
@@ -1030,6 +1044,11 @@ def generate_attack(
             return generate_attack(model, x, y, task, cfg, training, rng_seed=None)
     if task == "clean":
         return x.detach()
+    if not training:
+        from .attack_config import resolved_attack_config
+        # Legacy Linf helpers inherit the same norm budget and iteration controls.
+        target = "pgd" if task in ("fgsm", "bim", "mifgsm", "pgd_cw") else task
+        cfg = resolved_attack_config(cfg, target)
     steps = cfg.train_attack_steps if training else cfg.eval_attack_steps
     attack_model = _SemanticAttackView(model)
     attack_model.train(model.training)
@@ -1053,7 +1072,8 @@ def generate_attack(
         )
     if task == "patch":
         return NativeAdversary.patch(
-            attack_model, x, y, patch_size=cfg.patch_size, iters=steps
+            attack_model, x, y, patch_size=cfg.patch_size, iters=steps,
+            alpha=0.1 if training else cfg.patch_alpha
         )
     if task == "pgd_cw":
         return NativeAdversary.pgd_cw(
@@ -1070,10 +1090,10 @@ def generate_attack(
             attack_model,
             x,
             y,
-            c=10.0,
-            kappa=0,
+            c=cfg.cw_c,
+            kappa=cfg.cw_kappa,
             iters=cfg.cw_eval_steps,
-            lr=0.05,
+            lr=cfg.cw_lr,
             bound_eps=cfg.l2_eps,
         )
     raise ValueError(f"Unknown task: {task}")
@@ -1238,7 +1258,9 @@ def evaluate_accuracy(
                     logits, features = forward_with_features(model, attacked)
                 prediction = base_prediction(logits, cfg.num_classes)
                 if feature_collector is not None:
-                    feature_collector.add(range(total, total + y.numel()), y, features, prediction)
+                    from .test_subset import original_test_ids
+                    feature_collector.add(original_test_ids(loader.dataset, range(total, total + y.numel())),
+                                          y, features, prediction)
             correct += int((prediction == y).sum())
             total += y.numel()
     accuracy = 100.0 * correct / max(1, total)
@@ -1374,6 +1396,8 @@ def prepare_run_directory(cfg: ExperimentConfig) -> None:
             ignored = set(PLOT_FIELDS) | {"resume", "device", "workers", "output_root",
                 "run_name", "run_directory", "run_dir", "data_root", "autoattack_batch_size",
                 "autoattack_samples", "autoattack_subset_seed", "final_test_methods"}
+            from .attack_config import TEST_ONLY_FIELDS
+            ignored.update(TEST_ONLY_FIELDS)
             current = config_to_dict(cfg)
             changed = [k for k, v in current.items() if k not in ignored and stored.get(k) != v]
             if changed:
@@ -1436,6 +1460,12 @@ def final_evaluation(
     cfg: ExperimentConfig,
     device: torch.device,
 ) -> Dict[str, float]:
+    from .attack_config import for_test, evaluation_protocol
+    cfg = for_test(cfg)
+    from .test_subset import prepare_test_loaders, subset_manifest
+    loaders = prepare_test_loaders(loaders, cfg)
+    save_json(cfg.run_dir / "attack_test_protocol.json",
+              dict(evaluation_protocol(cfg), test_subset=subset_manifest(loaders.test)))
     prepare_final_evaluation(model, device)
     if cfg.plot_final_features:
         from .feature_plots import make_feature_store
@@ -1497,10 +1527,12 @@ def evaluate_autoattack(
             "or copy a complete autoattack package into this environment; see README.md."
         ) from exc
 
+    from .test_subset import subset_manifest, original_test_ids
+    shared = subset_manifest(loader)
     total_examples = len(loader.dataset)
     indices = autoattack_subset_indices(loader.dataset, cfg)
     count = len(indices)
-    mode = "full_test_set" if count == total_examples else "class_balanced_subset"
+    mode = "shared_test_subset" if shared is not None else ("full_test_set" if count == total_examples else "class_balanced_subset")
     class_counts = {str(label): 0 for label in range(cfg.num_classes)}
     for index in indices:
         label = str(dataset_target(loader.dataset, index))
@@ -1508,12 +1540,14 @@ def evaluate_autoattack(
     # Test-dataset-relative indices, in the exact input order used by both AA
     # norms and by paired clean/adversarial feature collection.
     save_json(cfg.run_dir / "autoattack_subset.json", {
-        "sampling_policy": AUTOATTACK_SAMPLING_POLICY, "mode": mode,
+        "sampling_policy": shared["policy"] if shared else AUTOATTACK_SAMPLING_POLICY, "mode": mode,
         "dataset": cfg.dataset, "test_dataset_size": total_examples,
-        "requested_samples": cfg.autoattack_samples, "effective_samples": count,
-        "subset_seed": cfg.autoattack_subset_seed, "num_classes": cfg.num_classes,
-        "class_counts": class_counts, "indices": indices,
-        "index_space": "loader.test.dataset (zero-based)",
+        "requested_samples": cfg.test_samples if shared else cfg.autoattack_samples, "effective_samples": count,
+        "subset_seed": cfg.test_subset_seed if shared else cfg.autoattack_subset_seed, "num_classes": cfg.num_classes,
+        "class_counts": class_counts, "indices": original_test_ids(loader.dataset, indices),
+        "loader_positions": indices,
+        "subset_sha256": shared["subset_sha256"] if shared else None,
+        "index_space": "original full test dataset (zero-based)" if shared else "loader.test.dataset (zero-based)",
     })
     print(f"AutoAttack {norm}: {count}/{total_examples} test examples, "
           f"sampling={mode}, batch_size={cfg.autoattack_batch_size}, device={device}; "
@@ -1568,7 +1602,7 @@ def evaluate_autoattack(
                 from .feature_plots import forward_with_features
                 logits, features = forward_with_features(model, x_batch)
                 prediction = base_prediction(logits, cfg.num_classes)
-                feature_collector.add(indices[start:end], y_batch, features, prediction)
+                feature_collector.add(original_test_ids(loader.dataset, indices[start:end]), y_batch, features, prediction)
             correct += int(prediction.eq(y_batch).sum().item())
             del x_batch, y_batch, prediction
     accuracy = 100.0 * correct / count

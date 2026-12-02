@@ -282,6 +282,9 @@ def test_partial_final_evaluation_resumes_and_invalidates(tmp_path, monkeypatch)
     called.clear()
     cfg.eval_attack_steps += 1
     joint.final_test(model, data, cfg, torch.device("cpu"), "sig")
+    assert called == []  # Validation changes no longer change final-test parameters.
+    cfg.test_attack_steps += 1
+    joint.final_test(model, data, cfg, torch.device("cpu"), "sig")
     assert called == list(cfg.final_test_methods)
 
 
